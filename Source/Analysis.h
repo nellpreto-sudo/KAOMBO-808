@@ -5,29 +5,33 @@
 
 namespace kaombo
 {
-constexpr int numBands = 3;                 // SUB, PUNCH, TONE
+constexpr int numBands = 4;                 // SUB, PUNCH, BOXINESS, PRESENCE
 constexpr float silenceDb = -50.0f;
 
 struct Target { float lo, hi; };
 using Targets = std::array<Target, numBands>;
 using Levels = std::array<float, numBands>;
 
-/** Presets: o "Trap Moderno" segue a tabela da especificação;
-    os outros dois são pontos de partida, a afinar de ouvido ou com Match. */
+inline const char* const profileNames[] = { "Modern Trap", "Aggressive Trap",
+                                            "Clean Sub (R&B / Afro)", "Club / Bass Heavy" };
+
+/** Alvos relativos, independentes do ganho da pista:
+    SUB e PUNCH em dB abaixo do pico; BOXINESS e PRESENCE em dB abaixo da fundamental. */
 inline Targets presetTargets (int index)
 {
-    if (index == 1) return {{ { -10.0f, -7.0f }, { -14.0f, -11.0f }, { -23.0f, -17.0f } }};  // Drill
-    if (index == 2) return {{ { -14.0f, -11.0f }, { -12.0f, -9.0f }, { -20.0f, -14.0f } }};  // Boing
-    return {{ { -12.0f, -9.0f }, { -14.0f, -11.0f }, { -22.0f, -16.0f } }};                  // Trap
+    if (index == 1) return {{ { -8, -3 }, { -14, -6 },  { -60, -10 }, { -22, -12 } }};  // Aggressive
+    if (index == 2) return {{ { -5, -2 }, { -22, -10 }, { -60, -16 }, { -60, -28 } }};  // Clean Sub
+    if (index == 3) return {{ { -5, -2 }, { -18, -9 },  { -60, -16 }, { -36, -22 } }};  // Club
+    return {{ { -6, -3 }, { -18, -8 }, { -60, -12 }, { -28, -16 } }};                    // Modern Trap
 }
 
-/** RMS por banda (30-60, 60-120, 120-800 Hz), 24 dB/oct, janela de 75 ms. */
+/** RMS por banda (24 dB/oct, janela de 75 ms) e pico geral com queda de 500 ms. */
 class BandMeter
 {
 public:
     void prepare (double sampleRate)
     {
-        const float edges[numBands][2] = { { 30, 60 }, { 60, 120 }, { 120, 800 } };
+        const float edges[numBands][2] = { { 30, 60 }, { 60, 130 }, { 200, 400 }, { 700, 1500 } };
         const juce::dsp::ProcessSpec spec { sampleRate, 512, 1 };
         const float q[2] = { 0.5412f, 1.3066f };
 
@@ -44,11 +48,14 @@ public:
             }
 
         coeff = (float) (1.0 - std::exp (-1.0 / (0.075 * sampleRate)));
+        release = (float) std::exp (-1.0 / (0.5 * sampleRate));
         power.fill (0.0f);
+        peak = 0.0f;
     }
 
     void push (float mono) noexcept
     {
+        peak = juce::jmax (std::abs (mono), peak * release);
         for (size_t b = 0; b < numBands; ++b)
         {
             float v = mono;
@@ -58,25 +65,35 @@ public:
         }
     }
 
-    float getDb (int band) const noexcept
-    {
-        return 10.0f * std::log10 (power[(size_t) band] + 1.0e-12f);
-    }
+    float getPower (int band) const noexcept   { return power[(size_t) band]; }
+    float getPeak() const noexcept             { return peak; }
 
 private:
     std::array<std::array<juce::dsp::StateVariableTPTFilter<float>, 4>, numBands> filters;
     Levels power {};
-    float coeff = 0.0f;
+    float coeff = 0.0f, release = 0.0f, peak = 0.0f;
 };
 
-/** Analisa uma referência: escolhe os 5 s com mais sub e devolve o RMS médio
-    de cada banda nesse trecho (ignora silêncio). Corre fora da thread de áudio. */
+/** Converte potências por banda + pico nas quatro leituras relativas. */
+inline Levels zoneValues (const Levels& power, float peak) noexcept
+{
+    auto db = [] (float p) { return 10.0f * std::log10 (p + 1.0e-12f); };
+    const float peakDb = db (peak * peak);
+    const float fundamental = juce::jmax (db (power[0]), db (power[1]));
+    return { db (power[0]) - peakDb, db (power[1]) - peakDb,
+             db (power[2]) - fundamental, db (power[3]) - fundamental };
+}
+
+/** Analisa os 5 s com mais graves de um áudio e devolve as leituras relativas.
+    Corre fora da thread de áudio. */
 inline bool analyseReference (const juce::AudioBuffer<float>& audio, double sampleRate, Levels& result)
 {
     BandMeter meter;
     meter.prepare (sampleRate);
     const int hop = (int) (sampleRate * 0.1);
-    std::vector<Levels> blocks;
+
+    struct Block { Levels power; float peak; };
+    std::vector<Block> blocks;
 
     for (int start = 0; start + hop <= audio.getNumSamples(); start += hop)
     {
@@ -87,41 +104,45 @@ inline bool analyseReference (const juce::AudioBuffer<float>& audio, double samp
                 mono += audio.getSample (c, i);
             meter.push (mono / (float) audio.getNumChannels());
         }
-        Levels p {};
+        Block block { {}, meter.getPeak() };
         for (int b = 0; b < numBands; ++b)
-            p[(size_t) b] = std::pow (10.0f, meter.getDb (b) * 0.1f);
-        blocks.push_back (p);
+            block.power[(size_t) b] = meter.getPower (b);
+        blocks.push_back (block);
     }
 
     if (blocks.empty())
         return false;
 
+    auto low = [&blocks] (size_t i) { return blocks[i].power[0] + blocks[i].power[1]; };
     const size_t window = juce::jmin ((size_t) 50, blocks.size());
     size_t best = 0;
-    float bestSub = -1.0f;
+    float bestLow = -1.0f;
     for (size_t s = 0; s + window <= blocks.size(); ++s)
     {
         float sum = 0.0f;
         for (size_t i = s; i < s + window; ++i)
-            sum += blocks[i][0];
-        if (sum > bestSub) { bestSub = sum; best = s; }
+            sum += low (i);
+        if (sum > bestLow) { bestLow = sum; best = s; }
     }
 
     Levels sum {};
+    float peakSum = 0.0f;
     int used = 0;
     for (size_t i = best; i < best + window; ++i)
-        if (10.0f * std::log10 (blocks[i][0] + blocks[i][1] + blocks[i][2] + 1.0e-12f) > silenceDb)
+        if (10.0f * std::log10 (low (i) + 1.0e-12f) > silenceDb)
         {
             for (size_t b = 0; b < numBands; ++b)
-                sum[b] += blocks[i][b];
+                sum[b] += blocks[i].power[b];
+            peakSum += blocks[i].peak;
             ++used;
         }
 
     if (used == 0)
         return false;
 
-    for (size_t b = 0; b < numBands; ++b)
-        result[b] = 10.0f * std::log10 (sum[b] / (float) used + 1.0e-12f);
+    for (auto& p : sum)
+        p /= (float) used;
+    result = zoneValues (sum, peakSum / (float) used);
     return true;
 }
 
@@ -210,7 +231,7 @@ public:
     }
 
 private:
-    static constexpr int size = 800;
+    static constexpr int size = 480;   // 120 ms a 4 kHz
     std::array<juce::dsp::StateVariableTPTFilter<float>, 2> lp;
     std::array<float, size> ring {};
     double rate = 4000.0;

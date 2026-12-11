@@ -38,7 +38,9 @@ int main (int argc, char** argv)
         {
             kaombo::Settings s;
             s.inputDb = 18; s.subDb = 6; s.punchDb = 6; s.mudDb = 6;
-            s.driveDb = 30; s.harmonics = 1; s.level = 1; s.clipDb = 12;
+            s.driveDb = 30; s.harmonics = 1; s.level = 1; s.clipDb = 12; s.outputDb = 0;
+            s.keyTrack = true;
+            s.saturation = channels == 1 ? kaombo::fuzz : kaombo::tape;
             kaombo::Engine e;
             e.setSettings (s);
             e.prepare (sr, channels);
@@ -56,7 +58,7 @@ int main (int argc, char** argv)
 
     {   // latência reportada = atraso real
         kaombo::Settings s;
-        s.level = 0; s.mudDb = 0; s.harmonics = 0; s.toneHz = 20000;
+        s.level = 0; s.mudDb = 0; s.harmonics = 0; s.toneHz = 20000; s.outputDb = 0;
         kaombo::Engine e;
         e.setSettings (s);
         e.prepare (48000, 1);
@@ -101,7 +103,7 @@ int main (int argc, char** argv)
             }
             return (float) juce::Decibels::gainToDecibels (2.0 * std::sqrt (re * re + im * im) / 48000.0, -120.0);
         };
-        for (float hz : { 150.0f, 250.0f, 750.0f })
+        for (float hz : { 150.0f, 250.0f, 750.0f, 950.0f })
         {
             const float off = spectrumAt (0.0f, hz), on = spectrumAt (0.5f, hz);
             check (on > off + 10.0f, "harmonico " + juce::String (hz) + " Hz: " + juce::String (off, 1)
@@ -145,13 +147,18 @@ int main (int argc, char** argv)
                    + juce::String (found, 2) + " " + kaombo::noteName (found));
         }
 
-    {   // medidor e match: seno de pico -6 dB = -9 dB RMS
+    {   // referência: um seno puro lê -3 dB relativo ao pico, a qualquer volume
         juce::AudioBuffer<float> b (2, 48000 * 8);
-        sine (b, 48000, 43.65f, 0.501f);
-        kaombo::Levels levels {};
-        const bool ok = kaombo::analyseReference (b, 48000, levels);
-        check (ok && std::abs (levels[0] + 9.0f) < 1.0f, "referencia: SUB " + juce::String (levels[0], 2) + " dB RMS");
+        for (float amp : { 0.5f, 0.05f })
+        {
+            sine (b, 48000, 43.65f, amp);
+            kaombo::Levels levels {};
+            const bool ok = kaombo::analyseReference (b, 48000, levels);
+            check (ok && std::abs (levels[0] + 3.0f) < 1.0f,
+                   "seno a pico " + juce::String (amp) + ": SUB " + juce::String (levels[0], 2) + " dB do pico");
+        }
 
+        sine (b, 48000, 43.65f, 0.5f);
         juce::TemporaryFile temp (".wav");
         {
             auto stream = temp.getFile().createOutputStream();
@@ -169,11 +176,80 @@ int main (int argc, char** argv)
                && a.getTargetName() == c.getTargetName(), "alvos guardados com o projeto");
     }
 
+    {   // ducking: o kick no sidechain baixa os graves
+        auto levelWith = [] (bool on)
+        {
+            kaombo::Settings s;
+            s.duckOn = on; s.duckDb = 6; s.level = 0; s.harmonics = 0;
+            kaombo::Engine e;
+            e.setSettings (s);
+            e.prepare (48000, 1);
+            juce::AudioBuffer<float> b (1, 48000), kick (1, 48000);
+            sine (b, 48000, 46.25f, 0.4f);
+            sine (kick, 48000, 60.0f, 0.8f);
+            juce::dsp::AudioBlock<float> block (b);
+            e.process (block, kick.getArrayOfReadPointers(), 1);
+            return juce::Decibels::gainToDecibels (b.getRMSLevel (0, 24000, 24000));
+        };
+        const float d = levelWith (true) - levelWith (false);
+        check (d < -4.0f && d > -7.0f, "ducking de 6 dB mede " + juce::String (d, 1) + " dB");
+    }
+
+    // Auto-Match em 808s sintéticos (F#1 com decaimento), nos quatro perfis
+    {
+        std::vector<float> audio (48000 * 6);
+        for (size_t i = 0; i < audio.size(); ++i)
+        {
+            const double t = (double) i / 48000.0, note = std::fmod (t, 0.857);
+            audio[i] = (float) (0.6 * std::exp (-note * 1.5) * std::tanh (1.5 * std::sin (
+                           juce::MathConstants<double>::twoPi * 46.25 * t)));
+        }
+        for (int profile = 0; profile < 4; ++profile)
+        {
+            kaombo::Settings s;
+            const auto targets = kaombo::presetTargets (profile);
+            const auto r = kaombo::autoMatch (audio, 48000, s, targets);
+            juce::String text;
+            for (auto v : r.zones)
+                text << juce::String (v, 1) << " ";
+            check (r.valid && r.greens >= 3, juce::String ("auto-match ") + kaombo::profileNames[profile] + ": "
+                   + juce::String (r.greens) + "/4 [" + text + "] sub " + juce::String (r.settings.subDb, 1)
+                   + " punch " + juce::String (r.settings.punchDb, 1) + " mud " + juce::String (r.settings.mudDb, 1)
+                   + " harm " + juce::String (r.settings.harmonics, 2));
+        }
+
+        // o fluxo completo no processador: captura -> cálculo -> knobs
+        KaomboProcessor p;
+        p.setPlayConfigDetails (2, 2, 48000, 512);
+        p.prepareToPlay (48000, 512);
+        p.startAutoMatch();
+        juce::AudioBuffer<float> b (2, 512);
+        juce::MidiBuffer midi;
+        for (size_t pos = 0; p.isListening() && pos < 48000 * 20; pos += 512)
+        {
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < 512; ++i)
+                    b.setSample (c, i, audio[(pos + (size_t) i) % audio.size()]);
+            p.processBlock (b, midi);
+        }
+        juce::String status = p.pollAutoMatch();
+        for (int i = 0; i < 600 && ! status.startsWith ("Auto-Match"); ++i)
+        {
+            juce::Thread::sleep (100);
+            status = p.pollAutoMatch();
+        }
+        check (status.contains ("verde"), "auto-match no processador: " + status);
+        check (std::abs (p.getFundamental() - 46.25f) < 0.6f,
+               "fundamental seguida no audio: " + juce::String (p.getFundamental(), 2) + " Hz");
+    }
+
     if (argc > 1)   // captura da interface com um 808 em Fá1
     {
         KaomboProcessor p;
         p.setPlayConfigDetails (2, 2, 48000, 512);
         p.prepareToPlay (48000, 512);
+        if (auto* key = p.apvts.getParameter ("key"))
+            key->setValueNotifyingHost (key->convertTo0to1 (19.0f));   // F# Minor
         std::unique_ptr<juce::AudioProcessorEditor> editor (p.createEditor());
         juce::AudioBuffer<float> b (2, 512);
         juce::MidiBuffer midi;
@@ -182,7 +258,7 @@ int main (int argc, char** argv)
         {
             for (int k = 0; k < 3; ++k, pos += 512)
             {
-                sine (b, 48000, 43.65f, 0.42f, pos);
+                sine (b, 48000, 46.25f, 0.42f, pos);
                 p.processBlock (b, midi);
             }
             juce::MessageManager::getInstance()->runDispatchLoopUntil (34);

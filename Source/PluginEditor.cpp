@@ -2,11 +2,11 @@
 
 namespace
 {
-    const juce::Colour background (0xff0b0f0d), panel (0xff131a16), line (0xff24302a),
-                       green (0xff2ee57a), white (0xfff2f5f3), dim (0xff7d8c84),
+    const juce::Colour background (0xff121216), panel (0xff1b1b22), line (0xff2d2d37),
+                       green (0xff2ee57a), white (0xfff2f5f3), dim (0xff8a8a98),
                        yellow (0xfff5c542), red (0xffff5252);
 
-    constexpr float minHz = 20.0f, maxHz = 8000.0f;
+    constexpr float minHz = 20.0f, maxHz = 1600.0f;
 
     juce::Font font (float height, bool bold = false)
     {
@@ -28,6 +28,9 @@ KaomboLookAndFeel::KaomboLookAndFeel()
     setColour (juce::PopupMenu::highlightedBackgroundColourId, green.withAlpha (0.25f));
     setColour (juce::TextButton::buttonColourId, panel);
     setColour (juce::TextButton::textColourOffId, green);
+    setColour (juce::ToggleButton::textColourId, white);
+    setColour (juce::ToggleButton::tickColourId, green);
+    setColour (juce::ToggleButton::tickDisabledColourId, dim);
 }
 
 void KaomboLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
@@ -64,20 +67,12 @@ KaomboDisplay::KaomboDisplay (KaomboProcessor& p) : processor (p)
 
 void KaomboDisplay::update()
 {
-    const double sr = processor.getSampleRate() > 0 ? processor.getSampleRate() : 44100.0;
-    if (! juce::exactlyEqual (sr, pitchRate))
-    {
-        pitchRate = sr;
-        pitch.prepare (sr);
-    }
-
     int total = 0;
     for (int pass = 0; pass < 8; ++pass)
     {
         const int n = processor.readScope (incoming.data(), (int) incoming.size());
         if (n == 0)
             break;
-        pitch.push (incoming.data(), n);
         std::copy (history.begin() + n, history.end(), history.begin());
         std::copy_n (incoming.begin(), n, history.end() - n);
         total += n;
@@ -97,20 +92,17 @@ void KaomboDisplay::update()
         smoothed[i] = db > smoothed[i] ? db : smoothed[i] + 0.25f * (db - smoothed[i]);
     }
 
-    const float hz = total > 0 ? pitch.detect() : 0.0f;
-    if (hz > 0.0f)           { fundamental = hz; pitchHold = 20; }
-    else if (pitchHold > 0)  { --pitchHold; }
-    else                     { fundamental = 0.0f; }
-
     // Mantém a última leitura por ~0,6 s para se conseguir ler entre notas.
-    for (int b = 0; b < kaombo::numBands; ++b)
+    if (total > 0 && processor.getLowDb() > kaombo::silenceDb)
     {
-        const auto i = (size_t) b;
-        const float db = total > 0 ? processor.getBandDb (b) : -120.0f;
-        if (db > kaombo::silenceDb)  { shown[i] = db; hold[i] = 18; }
-        else if (hold[i] > 0)        { --hold[i]; }
-        else                         { shown[i] = -120.0f; }
+        for (int z = 0; z < kaombo::numBands; ++z)
+            shown[(size_t) z] = processor.getZoneDb (z);
+        fundamental = processor.getFundamental();
+        hold = 18;
+        active = true;
     }
+    else if (hold > 0)  { --hold; }
+    else                { active = false; fundamental = 0.0f; }
 
     repaint();
 }
@@ -120,11 +112,23 @@ float KaomboDisplay::xForHz (float hz, juce::Rectangle<float> r) const
     return r.getX() + r.getWidth() * std::log (hz / minHz) / std::log (maxHz / minHz);
 }
 
+bool KaomboDisplay::inKey (int midi) const
+{
+    const int key = juce::roundToInt (processor.apvts.getRawParameterValue ("key")->load());
+    if (key <= 0)
+        return false;
+    const int root = (key - 1) % 12;
+    const int step = ((midi - root) % 12 + 12) % 12;
+    const int major[] = { 0, 2, 4, 5, 7, 9, 11 }, minor[] = { 0, 2, 3, 5, 7, 8, 10 };
+    const auto* scale = key <= 12 ? major : minor;
+    return std::find (scale, scale + 7, step) != scale + 7;
+}
+
 void KaomboDisplay::paint (juce::Graphics& g)
 {
     g.fillAll (background);
     auto r = getLocalBounds().toFloat();
-    paintLights (g, r.removeFromBottom (118.0f));
+    paintLights (g, r.removeFromBottom (132.0f));
     r.removeFromBottom (10.0f);
     paintSpectrum (g, r);
 }
@@ -134,34 +138,56 @@ void KaomboDisplay::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> r)
     g.setColour (panel);
     g.fillRoundedRectangle (r, 8.0f);
 
-    struct Zone { float lo, hi; const char* name; };
-    const Zone zones[] = { { 30, 60, "SUB" }, { 60, 120, "PUNCH" }, { 150, 350, "LAMA" },
-                           { 700, 1500, "PRESENCA" }, { 2000, 5000, "ATAQUE" } };
-    int index = 0;
-    for (const auto& z : zones)
+    const float edges[][2] = { { 30, 60 }, { 60, 130 }, { 200, 400 }, { 700, 1500 } };
+    const char* names[] = { "SUB", "PUNCH", "BOXINESS", "PRESENCE / GRIT" };
+    for (int z = 0; z < 4; ++z)
     {
-        const float x1 = xForHz (z.lo, r), x2 = xForHz (z.hi, r);
-        g.setColour ((index == 2 ? red : green).withAlpha (index % 2 == 0 ? 0.09f : 0.05f));
+        const float x1 = xForHz (edges[z][0], r), x2 = xForHz (edges[z][1], r);
+        g.setColour ((z == 2 ? red : green).withAlpha (z == 1 ? 0.05f : 0.09f));
         g.fillRect (x1, r.getY(), x2 - x1, r.getHeight());
         g.setColour (dim);
         g.setFont (font (11.0f, true));
-        g.drawText (z.name, juce::Rectangle<float> (x1, r.getY() + 6, x2 - x1, 14), juce::Justification::centred);
-        ++index;
+        g.drawText (names[z], juce::Rectangle<float> (x1, r.getY() + 6, x2 - x1, 14), juce::Justification::centred);
     }
 
     g.setFont (font (10.0f));
-    for (float hz : { 30.0f, 60.0f, 120.0f, 350.0f, 700.0f, 1500.0f, 5000.0f })
+    for (float hz : { 30.0f, 60.0f, 130.0f, 200.0f, 400.0f, 700.0f, 1500.0f })
     {
         const float x = xForHz (hz, r);
         g.setColour (line);
-        g.drawVerticalLine ((int) x, r.getY() + 24, r.getBottom() - 16);
+        g.drawVerticalLine ((int) x, r.getY() + 24, r.getBottom() - 28);
         g.setColour (dim);
         g.drawText (hz >= 1000 ? juce::String (hz / 1000.0f, 1) + "k" : juce::String ((int) hz),
                     juce::Rectangle<float> (x - 20, r.getBottom() - 15, 40, 12), juce::Justification::centred);
     }
 
+    // Notas do tom escolhido (tónica mais forte), com nome na zona do 808.
+    const int key = juce::roundToInt (processor.apvts.getRawParameterValue ("key")->load());
+    float lastLabel = -100.0f;
+    for (int midi = 16; midi <= 91; ++midi)
+    {
+        const float hz = 440.0f * std::pow (2.0f, (float) (midi - 69) / 12.0f);
+        if (hz < minHz || hz > maxHz || ! inKey (midi))
+            continue;
+        const bool root = midi % 12 == (key - 1) % 12;
+        const float x = xForHz (hz, r);
+        g.setColour (root ? white : dim);
+        g.fillRect (x - 0.75f, r.getBottom() - (root ? 28.0f : 24.0f), 1.5f, root ? 11.0f : 7.0f);
+        // nome só se não colidir com o anterior nem com o da tónica seguinte
+        const float semitone = xForHz (minHz * 1.05946f, r) - r.getX();
+        const int toRoot = ((key - 1) % 12 - midi % 12 + 12) % 12;
+        if (midi >= 24 && midi < 48 && (root || (x - lastLabel > 22.0f
+                                                 && ! (toRoot > 0 && (float) toRoot * semitone < 22.0f))))
+        {
+            lastLabel = x;
+            g.setFont (font (9.0f, root));
+            g.drawText (kaombo::noteName (hz), juce::Rectangle<float> (x - 12, r.getBottom() - 39, 24, 10),
+                        juce::Justification::centred);
+        }
+    }
+
     juce::Path path;
-    const double sr = pitchRate > 0 ? pitchRate : 44100.0;
+    const double sr = processor.getSampleRate() > 0 ? processor.getSampleRate() : 44100.0;
     bool started = false;
     for (float x = r.getX(); x <= r.getRight(); x += 2.0f)
     {
@@ -170,7 +196,7 @@ void KaomboDisplay::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> r)
         const int i = (int) bin;
         const float db = juce::jmap (bin - (float) i, smoothed[(size_t) i], smoothed[(size_t) i + 1]);
         const float y = juce::jmap (juce::jlimit (-72.0f, 0.0f, db), -72.0f, 0.0f,
-                                    r.getBottom() - 18, r.getY() + 26);
+                                    r.getBottom() - 40, r.getY() + 26);
         if (! started) { path.startNewSubPath (x, y); started = true; }
         else           { path.lineTo (x, y); }
     }
@@ -181,11 +207,12 @@ void KaomboDisplay::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> r)
     {
         const float x = xForHz (juce::jlimit (minHz, maxHz, fundamental), r);
         g.setColour (white.withAlpha (0.8f));
-        g.drawVerticalLine ((int) x, r.getY() + 24, r.getBottom() - 16);
+        g.drawVerticalLine ((int) x, r.getY() + 24, r.getBottom() - 40);
     }
 
-    auto box = juce::Rectangle<float> (r.getRight() - 150, r.getY() + 28, 138, 46);
-    g.setColour (background.withAlpha (0.85f));
+    const int midi = fundamental > 0 ? juce::roundToInt (69.0 + 12.0 * std::log2 (fundamental / 440.0)) : 0;
+    auto box = juce::Rectangle<float> (r.getRight() - 160, r.getY() + 28, 148, 58);
+    g.setColour (background.withAlpha (0.9f));
     g.fillRoundedRectangle (box, 6.0f);
     g.setColour (white);
     g.setFont (font (22.0f, true));
@@ -193,39 +220,48 @@ void KaomboDisplay::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> r)
     g.setColour (dim);
     g.setFont (font (11.0f));
     g.drawText (fundamental > 0 ? juce::String (fundamental, 1) + " Hz" : "sem nota",
-                box, juce::Justification::centred);
+                box.removeFromTop (14), juce::Justification::centred);
+    if (key > 0 && fundamental > 0)
+    {
+        const bool ok = inKey (midi);
+        g.setColour (ok ? green : red);
+        g.drawText (ok ? "no tom" : "FORA DO TOM", box, juce::Justification::centred);
+    }
 }
 
 void KaomboDisplay::paintLights (juce::Graphics& g, juce::Rectangle<float> r)
 {
-    const char* names[] = { "SUB  30-60 Hz", "PUNCH  60-120 Hz", "TONE  120-800 Hz" };
-    const char* low[] = { "Sub fraco", "808 magro", "Some no telemovel" };
-    const char* high[] = { "Engole o kick", "Boomy / embolado", "Distorcido demais" };
+    const char* names[] = { "SUB  30-60 Hz", "PUNCH  60-130 Hz", "BOXINESS  200-400 Hz", "PRESENCE  0.7-1.5 kHz" };
+    const char* good[] = { "No ponto", "No ponto", "LIMPO", "No ponto" };
+    const char* low[] = { "Sub fraco", "808 magro", "LIMPO", "Some no telemovel" };
+    const char* high[] = { "Sub a mais", "Boomy", "Embrulhado", "Grit a mais" };
 
     const auto targets = processor.getTargets();
-    const float offset = processor.apvts.getRawParameterValue ("offset")->load();
-    const float width = (r.getWidth() - 20.0f) / 3.0f;
+    const float width = (r.getWidth() - 30.0f) / 4.0f;
 
-    for (int b = 0; b < kaombo::numBands; ++b)
+    for (int z = 0; z < kaombo::numBands; ++z)
     {
-        const auto i = (size_t) b;
-        auto card = juce::Rectangle<float> (r.getX() + (float) b * (width + 10.0f), r.getY(), width, r.getHeight());
+        const auto i = (size_t) z;
+        auto card = juce::Rectangle<float> (r.getX() + (float) z * (width + 10.0f), r.getY(), width, r.getHeight());
         g.setColour (panel);
         g.fillRoundedRectangle (card, 8.0f);
-        card.reduce (12.0f, 8.0f);
 
-        const float db = shown[i];
-        const float lo = targets[i].lo + offset, hi = targets[i].hi + offset;
-        const bool silent = db <= kaombo::silenceDb;
-        const auto colour = silent ? line : db < lo ? yellow : db > hi ? red : green;
-        const juce::String verdict = silent ? "A espera de sinal" : db < lo ? low[b] : db > hi ? high[b] : "No ponto";
+        const float v = shown[i], lo = targets[i].lo, hi = targets[i].hi;
+        const auto colour = ! active ? line : v > hi ? red : v < lo ? yellow : green;
+        juce::String verdict = ! active ? "A espera de sinal" : v > hi ? high[z] : v < lo ? low[z] : good[z];
+        if (active && z == 0 && v < lo && fundamental > 60.0f)
+            verdict = "Nota acima de 60 Hz";
+
+        g.setColour (colour);
+        g.fillRoundedRectangle (card.withHeight (5.0f), 2.5f);
+        card.reduce (12.0f, 10.0f);
 
         g.setColour (dim);
         g.setFont (font (11.0f, true));
-        g.drawText (names[b], card.removeFromTop (14), juce::Justification::centredLeft);
+        g.drawText (names[z], card.removeFromTop (16), juce::Justification::centredLeft);
 
-        auto row = card.removeFromTop (44);
-        auto lamp = row.removeFromLeft (44).reduced (7.0f);
+        auto row = card.removeFromTop (46);
+        auto lamp = row.removeFromLeft (40).reduced (7.0f, 10.0f);
         g.setColour (colour.withAlpha (0.25f));
         g.fillEllipse (lamp.expanded (5.0f));
         g.setColour (colour);
@@ -233,29 +269,30 @@ void KaomboDisplay::paintLights (juce::Graphics& g, juce::Rectangle<float> r)
 
         row.removeFromLeft (10.0f);
         g.setColour (white);
-        g.setFont (font (22.0f, true));
-        g.drawText (silent ? "-- dB" : juce::String (db, 1) + " dB", row.removeFromTop (26),
-                    juce::Justification::centredLeft);
-        g.setColour (silent ? dim : colour);
+        g.setFont (font (21.0f, true));
+        g.drawText (active ? juce::String (juce::jmax (-60.0f, v), 1) + " dB" : "-- dB",
+                    row.removeFromTop (28), juce::Justification::centredLeft);
+        g.setColour (active ? colour : dim);
         g.setFont (font (12.0f));
         g.drawText (verdict, row, juce::Justification::centredLeft);
 
-        // Barra: -42..0 dB com a zona verde marcada
-        auto bar = card.removeFromTop (18).reduced (0.0f, 5.0f);
-        auto toX = [&bar] (float v) { return bar.getX() + bar.getWidth() * juce::jlimit (0.0f, 1.0f, (v + 42.0f) / 42.0f); };
+        auto bar = card.removeFromTop (20).reduced (0.0f, 6.0f);
+        auto toX = [&bar] (float d) { return bar.getX() + bar.getWidth() * juce::jlimit (0.0f, 1.0f, (d + 40.0f) / 40.0f); };
         g.setColour (background);
         g.fillRect (bar);
         g.setColour (green.withAlpha (0.35f));
         g.fillRect (toX (lo), bar.getY(), toX (hi) - toX (lo), bar.getHeight());
-        if (! silent)
+        if (active)
         {
             g.setColour (white);
-            g.fillRect (toX (db) - 1.5f, bar.getY() - 3, 3.0f, bar.getHeight() + 6);
+            g.fillRect (toX (v) - 1.5f, bar.getY() - 3, 3.0f, bar.getHeight() + 6);
         }
 
         g.setColour (dim);
         g.setFont (font (10.0f));
-        g.drawText ("alvo " + juce::String (lo, 1) + " a " + juce::String (hi, 1) + " dB RMS",
+        const juce::String range = lo <= -59.0f ? "abaixo de " + juce::String (hi, 0)
+                                                : juce::String (lo, 0) + " a " + juce::String (hi, 0);
+        g.drawText ("alvo " + range + (z < 2 ? " dB do pico" : " dB da nota"),
                     card, juce::Justification::centredLeft);
     }
 }
@@ -268,62 +305,107 @@ KaomboEditor::KaomboEditor (KaomboProcessor& p)
     addAndMakeVisible (content);
     content.setBounds (0, 0, baseWidth, baseHeight);
     content.addAndMakeVisible (display);
-    display.setBounds (16, 60, baseWidth - 32, 290);
+    display.setBounds (16, 60, baseWidth - 32, 310);
 
-    const char* ids[] = { "input", "hpf", "sub", "level", "punch", "mud",
-                          "drive", "harm", "tone", "clip", "output", "offset" };
-    const char* titles[] = { "INPUT", "LOW CUT", "SUB", "NIVELAR", "PUNCH", "ANTI-LAMA",
-                             "DRIVE", "HARMONICOS", "HIGH CUT", "CLIPPER", "OUTPUT", "AJUSTE ALVO" };
+    // { id, título, x, y, largura, altura }
+    struct Spec { const char* id; const char* title; int x, y, w, h; };
+    const Spec specs[] = {
+        { "sub", "SUB", 16, 382, 217, 118 },      { "punch", "PUNCH", 233, 382, 217, 118 },
+        { "mud", "MUD CUT", 450, 382, 217, 118 }, { "harm", "HARMONICS", 667, 382, 217, 118 },
+        { "input", "INPUT", 16, 548, 108, 92 },   { "hpf", "HPF", 124, 548, 108, 92 },
+        { "level", "NIVELAR", 232, 548, 108, 92 },{ "drive", "DRIVE", 340, 548, 108, 92 },
+        { "tone", "LOW-PASS", 448, 548, 108, 92 },{ "clip", "CLIPPER", 556, 548, 108, 92 },
+        { "duck", "DUCK KICK", 664, 548, 108, 92 },{ "output", "OUTPUT TRIM", 772, 548, 108, 92 } };
 
     for (size_t i = 0; i < knobs.size(); ++i)
     {
         auto& k = knobs[i];
-        const int col = (int) i % 6, row = (int) i / 6;
-        const int w = (baseWidth - 32) / 6, x = 16 + col * w, y = 362 + row * 116;
+        const auto& s = specs[i];
 
-        k.label.setText (titles[i], juce::dontSendNotification);
+        k.label.setText (s.title, juce::dontSendNotification);
         k.label.setJustificationType (juce::Justification::centred);
-        k.label.setFont (font (11.0f, true));
-        k.label.setBounds (x, y, w, 16);
+        k.label.setFont (font (i < 4 ? 13.0f : 11.0f, true));
+        k.label.setBounds (s.x, s.y, s.w, 16);
         content.addAndMakeVisible (k.label);
 
         k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
         k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
-        k.slider.setBounds (x, y + 16, w, 94);
+        k.slider.setBounds (s.x, s.y + 16, s.w, s.h - 16);
         content.addAndMakeVisible (k.slider);
         k.slider.sendLookAndFeelChange();
-        k.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
-            processor.apvts, ids[i], k.slider);
+        k.attachment = std::make_unique<APVTS::SliderAttachment> (processor.apvts, s.id, k.slider);
 
-        if (auto* param = processor.apvts.getParameter (ids[i]))
+        if (auto* param = processor.apvts.getParameter (s.id))
         {
             k.slider.setTextValueSuffix (" " + param->getLabel());
             k.slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
         }
     }
 
-    preset.addItemList ({ "Trap Moderno", "Drill / Sub Pesado", "Boing / 808 Curto" }, 1);
-    preset.setTextWhenNothingSelected ("Alvos: preset");
-    preset.setBounds (430, 16, 190, 28);
-    preset.onChange = [this]
+    auto addHint = [this] (juce::Label& label, const char* text, int x)
     {
-        const int i = preset.getSelectedItemIndex();
-        if (i >= 0)
-            processor.setTargets (kaombo::presetTargets (i), preset.getText());
+        label.setText (text, juce::dontSendNotification);
+        label.setJustificationType (juce::Justification::centred);
+        label.setFont (font (11.0f));
+        label.setBounds (x, 506, 217, 24);
+        content.addAndMakeVisible (label);
     };
-    content.addAndMakeVisible (preset);
+    addHint (subHint, "Segue a fundamental", 16);
+    addHint (mudHint, "Corte dinamico", 450);
 
-    match.setBounds (632, 16, 212, 28);
-    match.onClick = [this] { chooseReference(); };
-    content.addAndMakeVisible (match);
+    keyTrack.setBounds (292, 506, 100, 24);
+    content.addAndMakeVisible (keyTrack);
+    keyTrackAttachment = std::make_unique<APVTS::ButtonAttachment> (processor.apvts, "keytrack", keyTrack);
 
-    targetLabel.setBounds (200, 16, 222, 28);
-    targetLabel.setJustificationType (juce::Justification::centredRight);
-    targetLabel.setFont (font (12.0f));
-    content.addAndMakeVisible (targetLabel);
+    saturation.addItemList ({ "Tube", "Tape", "Fuzz" }, 1);
+    saturation.setBounds (721, 506, 108, 24);
+    content.addAndMakeVisible (saturation);
+    satAttachment = std::make_unique<APVTS::ComboBoxAttachment> (processor.apvts, "sat", saturation);
+
+    sidechain.setBounds (660, 534, 130, 18);
+    content.addAndMakeVisible (sidechain);
+    sidechainAttachment = std::make_unique<APVTS::ButtonAttachment> (processor.apvts, "duckon", sidechain);
+
+    kickStatus.setBounds (772, 534, 112, 18);
+    kickStatus.setFont (font (10.0f));
+    content.addAndMakeVisible (kickStatus);
+
+    if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (processor.apvts.getParameter ("key")))
+        key.addItemList (choice->choices, 1);
+    key.setBounds (236, 16, 120, 28);
+    content.addAndMakeVisible (key);
+    keyAttachment = std::make_unique<APVTS::ComboBoxAttachment> (processor.apvts, "key", key);
+
+    for (int i = 0; i < 4; ++i)
+        profile.addItem (kaombo::profileNames[i], i + 1);
+    profile.setBounds (366, 16, 190, 28);
+    profile.onChange = [this]
+    {
+        const int i = profile.getSelectedItemIndex();
+        if (i >= 0)
+            processor.setTargets (kaombo::presetTargets (i), profile.getText());
+    };
+    content.addAndMakeVisible (profile);
+
+    autoMatch.setBounds (566, 16, 120, 28);
+    autoMatch.onClick = [this]
+    {
+        if (processor.isListening()) processor.cancelAutoMatch();
+        else                         processor.startAutoMatch();
+    };
+    content.addAndMakeVisible (autoMatch);
+
+    matchRef.setBounds (696, 16, 100, 28);
+    matchRef.onClick = [this] { chooseReference(); };
+    content.addAndMakeVisible (matchRef);
+
+    status.setBounds (800, 14, 96, 32);
+    status.setFont (font (10.0f));
+    status.setMinimumHorizontalScale (0.8f);
+    content.addAndMakeVisible (status);
 
     setResizable (true, true);
-    setResizeLimits (645, 450, 1720, 1200);
+    setResizeLimits (675, 495, 1800, 1320);
     getConstrainer()->setFixedAspectRatio ((double) baseWidth / baseHeight);
     setSize (baseWidth, baseHeight);
 
@@ -339,7 +421,18 @@ KaomboEditor::~KaomboEditor()
 
 void KaomboEditor::timerCallback()
 {
-    targetLabel.setText (processor.getTargetName(), juce::dontSendNotification);
+    status.setText (processor.pollAutoMatch(), juce::dontSendNotification);
+    autoMatch.setButtonText (processor.isListening() ? "CANCELAR" : "AUTO-MATCH");
+
+    // O nome do alvo pode vir do projeto ou de um ficheiro de referência.
+    const auto name = processor.getTargetName();
+    if (profile.getText() != name)
+        profile.setText (name, juce::dontSendNotification);
+
+    const bool kick = processor.hasKickSignal();
+    kickStatus.setText (kick ? "kick a entrar" : "sem sinal do kick", juce::dontSendNotification);
+    kickStatus.setColour (juce::Label::textColourId, kick ? green : dim);
+
     display.update();
 }
 
@@ -352,12 +445,7 @@ void KaomboEditor::chooseReference()
                           [safe] (const juce::FileChooser& fc)
     {
         const auto file = fc.getResult();
-        if (safe == nullptr || file == juce::File())
-            return;
-
-        if (safe->processor.matchReference (file))
-            safe->preset.setSelectedId (0, juce::dontSendNotification);
-        else
+        if (safe != nullptr && file != juce::File() && ! safe->processor.matchReference (file))
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "KAOMBO 808",
                 "Nao consegui analisar este ficheiro. Usa um WAV ou AIFF com audio nos graves.");
     });
@@ -368,10 +456,13 @@ void KaomboEditor::paint (juce::Graphics& g)
     g.fillAll (background);
     g.addTransform (juce::AffineTransform::scale ((float) getWidth() / baseWidth));
     g.setColour (white);
-    g.setFont (font (28.0f, true));
-    g.drawText ("KAOMBO", 16, 12, 140, 36, juce::Justification::centredLeft);
+    g.setFont (font (24.0f, true));
+    g.drawText ("KAOMBO", 16, 10, 110, 26, juce::Justification::centredLeft);
     g.setColour (green);
-    g.drawText ("808", 150, 12, 60, 36, juce::Justification::centredLeft);
+    g.drawText ("808", 132, 10, 50, 26, juce::Justification::centredLeft);
+    g.setColour (dim);
+    g.setFont (font (10.0f, true));
+    g.drawText ("TONAL LOCK", 17, 36, 120, 14, juce::Justification::centredLeft);
 }
 
 void KaomboEditor::resized()

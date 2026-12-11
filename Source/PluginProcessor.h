@@ -1,12 +1,13 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "Engine.h"
-#include "Analysis.h"
+#include "AutoMatch.h"
 
 class KaomboProcessor : public juce::AudioProcessor
 {
 public:
     KaomboProcessor();
+    ~KaomboProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -33,7 +34,16 @@ public:
     // --- usado pela interface ---
     juce::AudioProcessorValueTreeState apvts;
 
-    float getBandDb (int band) const         { return bandDb[(size_t) band].load(); }
+    float getZoneDb (int zone) const         { return zoneDb[(size_t) zone].load(); }
+    float getLowDb() const                   { return lowDb.load(); }     // para saber se há sinal
+    float getFundamental() const             { return fundamental.load(); }
+    bool hasKickSignal() const               { return keyPresent.load(); }
+
+    // Auto-Match: ouve 4 compassos da entrada e ajusta Sub, Punch, Mud e Harmonics.
+    void startAutoMatch();
+    void cancelAutoMatch();
+    juce::String pollAutoMatch();            // thread da interface; devolve o estado
+    bool isListening() const                 { const int s = captureState.load(); return s == armed || s == recording; }
     kaombo::Targets getTargets() const;
     void setTargets (const kaombo::Targets&, const juce::String& name);
     juce::String getTargetName() const;
@@ -52,8 +62,20 @@ private:
     kaombo::BandMeter meter;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 8192 };
 
-    std::array<std::atomic<float>*, 11> raw {};
-    std::array<std::atomic<float>, kaombo::numBands> bandDb;
+    std::array<std::atomic<float>*, 15> raw {};
+    std::array<std::atomic<float>, kaombo::numBands> zoneDb;
+    std::atomic<float> lowDb { -120.0f }, fundamental { 0.0f }, bpm { 140.0f };
+    std::atomic<bool> keyPresent { false };
+
+    enum CaptureState { idle, armed, recording, ready };
+    void captureInput (const juce::AudioBuffer<float>&);
+    std::vector<float> capture;
+    double captureRate = 44100.0;
+    std::atomic<int> captureState { idle }, capturePos { 0 }, captureLength { 0 };
+    std::atomic<bool> matching { false }, resultReady { false };
+    juce::CriticalSection captureLock, resultLock;   // nunca usados na thread de áudio
+    kaombo::MatchResult result;
+    juce::String status;
     std::array<std::atomic<float>, kaombo::numBands * 2> targets;
     juce::CriticalSection nameLock;            // nunca usado na thread de áudio
     juce::String targetName;
@@ -61,6 +83,8 @@ private:
     static constexpr int scopeSize = 1 << 15;
     juce::AbstractFifo fifo { scopeSize };
     std::array<float, scopeSize> scope {};
+
+    juce::ThreadPool pool { 1 };             // último membro: é destruído primeiro
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (KaomboProcessor)
 };

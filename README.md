@@ -11,17 +11,25 @@ semáforo se o sub, o punch e o tone estão no lugar.
 
 ## Cadeia
 
-Low Cut 24 dB/oct → Sub (45 Hz) + nivelador → Punch (95 Hz) → corte dinâmico de lama
-(~212 Hz) → 4x oversampling [harmónicos em paralelo, 100 Hz–1,5 kHz → High Cut → soft clip] → Output.
+HPF 24 dB/oct → Sub Boost estreito na fundamental → nivelador + ducking do kick (abaixo de 120 Hz)
+→ Punch (100 Hz, ou 2x a nota com Key-Track) → Mud Cut dinâmico (~283 Hz) → 4x oversampling
+[harmónicos em paralelo Tube / Tape / Fuzz → low-pass → soft clip] → Output Trim.
 
-## Semáforo
+## Semáforo (4 zonas)
 
-Amarelo = abaixo do alvo, verde = no ponto, vermelho = acima. RMS em dBFS, janela de 75 ms.
+Os alvos são relativos, por isso não dependem do volume da pista:
+SUB e PUNCH em dB abaixo do pico; BOXINESS e PRESENCE em dB abaixo da fundamental.
 
-- Os níveis são absolutos: dependem do ganho da pista. Usa **Ajuste Alvo** para deslocar os três.
-- **Match Referência** (WAV, AIFF, FLAC): analisa os 5 s com mais sub. Numa música já
-  masterizada os alvos saem altos; baixa o **Ajuste Alvo**.
-- O preset Trap Moderno segue a especificação; Drill e Boing são pontos de partida.
+- **Perfis:** Modern Trap, Aggressive Trap, Clean Sub, Club. São pontos de partida.
+- **Match Ref:** tira os alvos de um WAV/AIFF/FLAC (os 5 s com mais graves).
+- **Auto-Match:** clica, toca o 808 e espera 4 compassos. Ajusta Sub, Punch, Mud e Harmonics.
+  A janela do plugin tem de ficar aberta.
+- **Tom:** marca as notas da escala no espectro e avisa se o 808 está fora do tom.
+
+## Sidechain do kick
+
+Envia o kick para a entrada Sidechain do plugin (Studio One: botão Sidechain na janela do plugin;
+FL Studio: rotear o canal do kick para o canal do 808 como sidechain e escolher a entrada no wrapper).
 
 ## Compilar e testar
 

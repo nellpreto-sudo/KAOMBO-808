@@ -1,26 +1,33 @@
 #pragma once
 #include <juce_dsp/juce_dsp.h>
 #include <array>
+#include "Analysis.h"
 
 namespace kaombo
 {
+enum Saturation { tube = 0, tape, fuzz };
+
 struct Settings
 {
     float inputDb = 0.0f;
     float hpfHz = 25.0f;       // 20..30 Hz
-    float subDb = 0.0f;        // bell 45 Hz
+    float subDb = 0.0f;        // bell estreito na fundamental
     float level = 0.35f;       // 0..1, nivelador da fundamental
-    float punchDb = 0.0f;      // bell 95 Hz
-    float mudDb = 3.0f;        // corte dinâmico máximo, 0..6 dB
-    float driveDb = 18.0f;     // gerador de harmónicos
-    float harmonics = 0.25f;   // mistura paralela, 0..1
-    float toneHz = 5000.0f;    // low-pass
-    float clipDb = 0.0f;       // ganho para dentro do clipper
-    float outputDb = 0.0f;
+    float punchDb = 0.0f;      // bell 100 Hz, ou 2x a fundamental com Key-Track
+    float mudDb = 4.0f;        // corte dinâmico máximo, 0..6 dB
+    float driveDb = 18.0f;
+    float harmonics = 0.35f;   // mistura paralela, 0..1
+    float toneHz = 3000.0f;    // low-pass
+    float clipDb = 0.0f;
+    float outputDb = -1.0f;
+    bool keyTrack = false;
+    int saturation = tube;
+    bool duckOn = true;        // só atua se chegar sinal ao sidechain
+    float duckDb = 3.0f;
 };
 
-/** Cadeia: HPF 24 dB/oct -> sub (EQ + nivelador) -> punch -> corte de lama
-    -> [4x oversampling: harmónicos paralelos -> low-pass -> soft clip] -> saída.
+/** Cadeia: HPF 24 dB/oct -> sub na fundamental -> nivelador e ducking do kick -> punch
+    -> corte de lama -> [4x oversampling: harmónicos paralelos -> low-pass -> soft clip] -> saída.
     Não aloca memória depois de prepare(). */
 class Engine
 {
@@ -53,17 +60,19 @@ public:
 
         setup (hpf1, base, Type::highpass, settings.hpfHz, 0.5412f);   // Butterworth de 4.ª ordem
         setup (hpf2, base, Type::highpass, settings.hpfHz, 1.3066f);
-        setup (subBell, base, Type::bandpass, 45.0f, bellQ);
-        setup (punchBell, base, Type::bandpass, 95.0f, bellQ);
-        setup (mudBand, base, Type::bandpass, 212.0f, mudQ);
+        setup (subBell, base, Type::bandpass, 45.0f, subQ);
+        setup (punchBell, base, Type::bandpass, 100.0f, bellQ);
+        setup (mudBand, base, Type::bandpass, 283.0f, mudQ);
 
         split.prepare (base);
-        split.setCutoffFrequency (100.0f);
+        split.setCutoffFrequency (120.0f);
 
         setup (harmSource, over, Type::lowpass, 200.0f, 0.707f);
         setup (harmHp1, over, Type::highpass, 100.0f, 0.5412f);
         setup (harmHp2, over, Type::highpass, 100.0f, 1.3066f);
-        setup (harmLp, over, Type::lowpass, 1500.0f, 0.707f);
+        setup (harmDip, over, Type::bandpass, 283.0f, 1.0f);      // não enche a zona de lama
+        setup (harmLift, over, Type::bandpass, 950.0f, 1.0f);     // presença para telemóvel
+        setup (harmLp, over, Type::lowpass, 2000.0f, 0.707f);
         setup (toneLp, over, Type::lowpass, settings.toneHz, 0.707f);
 
         for (auto* s : { &inputGain, &subGain, &levelAmount, &punchGain, &mudDepth, &outputGain, &hpfHz })
@@ -74,6 +83,13 @@ public:
         fastCoeff = coeff (0.040, sr);
         slowCoeff = coeff (1.5, sr);
         mudCoeff = coeff (0.030, sr);
+        keyAttack = coeff (0.001, sr);
+        keyRelease = coeff (0.080, sr);
+        subHz.reset (sr, 0.03);
+        punchHz.reset (sr, 0.03);
+        subHz.setCurrentAndTargetValue (45.0f);
+        punchHz.setCurrentAndTargetValue (100.0f);
+        tracker.prepare (sr);
         envAttack = coeff (0.001, osRate);
         envRelease = coeff (0.080, osRate);
 
@@ -84,14 +100,18 @@ public:
     void reset()
     {
         for (auto* f : { &hpf1, &hpf2, &subBell, &punchBell, &mudBand,
-                         &harmSource, &harmHp1, &harmHp2, &harmLp, &toneLp })
+                         &harmSource, &harmHp1, &harmHp2, &harmDip, &harmLift, &harmLp, &toneLp })
             f->reset();
         split.reset();
         if (oversampling != nullptr)
             oversampling->reset();
         fastPower = slowPower = mudPower = fullPower = env = 0.0f;
-        activeSamples = 0;
+        keyEnv = fundamental = 0.0f;
+        activeSamples = sinceDetect = 0;
     }
+
+    /** Última fundamental detetada na entrada (Hz), 0 se ainda não houve nota. */
+    float getFundamental() const noexcept   { return fundamental; }
 
     int getLatencySamples() const
     {
@@ -104,13 +124,16 @@ public:
         applyTargets (false);
     }
 
-    void process (juce::dsp::AudioBlock<float> block)
+    /** key: canais do sidechain (kick), ou nullptr. */
+    void process (juce::dsp::AudioBlock<float> block,
+                  const float* const* key = nullptr, int keyChannels = 0)
     {
         for (size_t start = 0; start < block.getNumSamples(); start += chunkSize)
         {
             auto chunk = block.getSubBlock (start, juce::jmin ((size_t) chunkSize,
                                                               block.getNumSamples() - start));
-            processBase (chunk);
+            track (chunk);
+            processBase (chunk, key, keyChannels, (int) start);
             auto up = oversampling->processSamplesUp (chunk);
             processOversampled (up);
             oversampling->processSamplesDown (chunk);
@@ -143,7 +166,7 @@ private:
     using Filter = juce::dsp::StateVariableTPTFilter<float>;
     using Smooth = juce::SmoothedValue<float>;
 
-    static constexpr float bellQ = 1.2f, mudQ = 1.4f;
+    static constexpr float subQ = 3.0f, bellQ = 1.2f, mudQ = 1.4f;
     static constexpr float gate = 1.0e-5f;   // -50 dB em potência
 
     static float coeff (double seconds, double rate)
@@ -173,9 +196,37 @@ private:
         set (outputGain, gain (settings.outputDb));
     }
 
-    void processBase (juce::dsp::AudioBlock<float>& block)
+    /** Segue a nota na entrada (a cada 20 ms), também com a janela fechada e no render. */
+    void track (const juce::dsp::AudioBlock<float>& block)
+    {
+        std::array<float, chunkSize> mono {};
+        const int n = (int) block.getNumSamples();
+        for (int c = 0; c < channels; ++c)
+            for (int i = 0; i < n; ++i)
+                mono[(size_t) i] += block.getChannelPointer ((size_t) c)[i] / (float) channels;
+        tracker.push (mono.data(), n);
+
+        sinceDetect += n;
+        if (sinceDetect >= (int) (0.02 * sr))
+        {
+            sinceDetect = 0;
+            const float hz = tracker.detect();
+            if (hz > 0.0f)
+                fundamental = hz;
+        }
+
+        const bool known = fundamental > 0.0f;
+        subHz.setTargetValue (known ? juce::jlimit (28.0f, 120.0f, fundamental) : 45.0f);
+        punchHz.setTargetValue (settings.keyTrack && known
+                                    ? juce::jlimit (60.0f, 200.0f, 2.0f * fundamental) : 100.0f);
+    }
+
+    void processBase (juce::dsp::AudioBlock<float>& block,
+                      const float* const* key, int keyChannels, int keyOffset)
     {
         const int n = (int) block.getNumSamples();
+        subBell.setCutoffFrequency (subHz.skip (n));
+        punchBell.setCutoffFrequency (punchHz.skip (n));
         const float cutoff = hpfHz.skip (n);
         hpf1.setCutoffFrequency (cutoff);
         hpf2.setCutoffFrequency (cutoff);
@@ -195,7 +246,7 @@ private:
             {
                 float v = block.getChannelPointer ((size_t) c)[i] * in;
                 v = hpf2.processSample (c, hpf1.processSample (c, v));
-                v += (sg - 1.0f) * subBell.processSample (c, v) / bellQ;
+                v += (sg - 1.0f) * subBell.processSample (c, v) / subQ;
                 split.processSample (c, v, low[(size_t) c], high[(size_t) c]);
                 lowPower = juce::jmax (lowPower, low[(size_t) c] * low[(size_t) c]);
             }
@@ -216,6 +267,18 @@ private:
                 }
                 const float ratio = juce::jlimit (0.25f, 4.0f, slowPower / fastPower);
                 levelGain = std::pow (ratio, 0.5f * amount);
+            }
+
+            // Ducking: o kick no sidechain baixa só os graves do 808.
+            float kick = 0.0f;
+            for (int c = 0; c < keyChannels; ++c)
+                kick = juce::jmax (kick, std::abs (key[c][keyOffset + i]));
+            keyEnv += (kick > keyEnv ? keyAttack : keyRelease) * (kick - keyEnv);
+            if (settings.duckOn && keyEnv > 0.03f)
+            {
+                const float amountDb = settings.duckDb * juce::jlimit (0.0f, 1.0f,
+                    (juce::Decibels::gainToDecibels (keyEnv) + 30.0f) / 18.0f);
+                levelGain *= juce::Decibels::decibelsToGain (-amountDb);
             }
 
             float bandPower = 0.0f, totalPower = 0.0f;
@@ -246,6 +309,7 @@ private:
     {
         const int n = (int) block.getNumSamples();
         toneLp.setCutoffFrequency (toneHz.skip (n));
+        const int mode = settings.saturation;
         constexpr float bias = 0.35f;   // assimetria -> harmónicos pares
         const float offset = std::tanh (bias);
 
@@ -269,8 +333,14 @@ private:
             {
                 // Normalizado pelo envelope: o timbre não muda com o volume
                 // e os harmónicos seguem a cauda do 808.
-                float h = (std::tanh (d * src[(size_t) c] / norm + bias) - offset) * env;
-                h = harmLp.processSample (c, harmHp2.processSample (c, harmHp1.processSample (c, h)));
+                const float u = d * src[(size_t) c] / norm;
+                float h = mode == fuzz ? juce::jlimit (-0.8f, 1.0f, 4.0f * u)
+                        : mode == tape ? u / std::sqrt (1.0f + u * u)
+                                       : std::tanh (u + bias) - offset;
+                h = harmHp2.processSample (c, harmHp1.processSample (c, h * env));
+                h -= 0.5f * harmDip.processSample (c, h);        // -6 dB a 283 Hz
+                h += 1.8f * harmLift.processSample (c, h);       // +9 dB a 950 Hz
+                h = harmLp.processSample (c, h);
 
                 auto* data = block.getChannelPointer ((size_t) c);
                 const float y = toneLp.processSample (c, data[i] + mix * h);
@@ -284,11 +354,15 @@ private:
     int channels = 2, activeSamples = 0;
 
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampling;
-    Filter hpf1, hpf2, subBell, punchBell, mudBand, harmSource, harmHp1, harmHp2, harmLp, toneLp;
+    Filter hpf1, hpf2, subBell, punchBell, mudBand, harmSource, harmHp1, harmHp2, harmDip, harmLift, harmLp, toneLp;
     juce::dsp::LinkwitzRileyFilter<float> split;
 
     Smooth inputGain, hpfHz, subGain, levelAmount, punchGain, mudDepth,
            drive, harmMix, toneHz, clipGain, outputGain;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> subHz { 45.0f }, punchHz { 100.0f };
+    PitchTracker tracker;
+    float keyAttack = 0, keyRelease = 0, keyEnv = 0, fundamental = 0;
+    int sinceDetect = 0;
 
     float fastCoeff = 0, slowCoeff = 0, mudCoeff = 0, envAttack = 0, envRelease = 0;
     float fastPower = 0, slowPower = 0, mudPower = 0, fullPower = 0, env = 0;
