@@ -1,0 +1,43 @@
+name: Build KAOMBO 808 (VST3 Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DKAOMBO_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Testes
+        run: ./build/KaomboTests_artefacts/Release/KaomboTests.exe
+
+      - name: Package
+        shell: bash
+        run: |
+          cd "build/Kaombo808_artefacts/Release/VST3"
+          7z a -tzip "$GITHUB_WORKSPACE/KAOMBO808-Windows-VST3.zip" "KAOMBO 808.vst3"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KAOMBO808-Windows-VST3
+          path: KAOMBO808-Windows-VST3.zip
+
+      - name: Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: KAOMBO808-Windows-VST3.zip
