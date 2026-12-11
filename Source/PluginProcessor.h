@@ -3,7 +3,8 @@
 #include "Engine.h"
 #include "AutoMatch.h"
 
-class KaomboProcessor : public juce::AudioProcessor
+class KaomboProcessor : public juce::AudioProcessor,
+                        private juce::Timer
 {
 public:
     KaomboProcessor();
@@ -39,12 +40,13 @@ public:
     float getFundamental() const             { return fundamental.load(); }
     bool hasKickSignal() const               { return keyPresent.load(); }
 
-    // Auto-Match: ouve 4 compassos da entrada e ajusta Sub, Punch, Mud e Harmonics.
+    // Auto-Match: um clique, ouve 4 s do 808 e ajusta a cadeia toda.
     void startAutoMatch();
     void cancelAutoMatch();
     juce::String pollAutoMatch();            // thread da interface; devolve o estado
     bool isListening() const                 { const int s = captureState.load(); return s == armed || s == recording; }
     kaombo::Targets getTargets() const;
+    kaombo::Targets getEffectiveTargets() const;     // com o Ajuste Alvo
     void setTargets (const kaombo::Targets&, const juce::String& name);
     juce::String getTargetName() const;
 
@@ -54,6 +56,7 @@ public:
     int readScope (float* dest, int maxSamples);   // um único leitor (o editor)
 
 private:
+    void timerCallback() override;
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     kaombo::Settings readSettings() const;
     void pushAnalysis (const juce::AudioBuffer<float>&);
@@ -62,9 +65,9 @@ private:
     kaombo::BandMeter meter;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 8192 };
 
-    std::array<std::atomic<float>*, 15> raw {};
+    std::array<std::atomic<float>*, 16> raw {};
     std::array<std::atomic<float>, kaombo::numBands> zoneDb;
-    std::atomic<float> lowDb { -120.0f }, fundamental { 0.0f }, bpm { 140.0f };
+    std::atomic<float> lowDb { -120.0f }, fundamental { 0.0f };
     std::atomic<bool> keyPresent { false };
 
     enum CaptureState { idle, armed, recording, ready };

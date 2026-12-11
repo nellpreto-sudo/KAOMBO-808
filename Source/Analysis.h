@@ -19,11 +19,31 @@ inline const char* const profileNames[] = { "Modern Trap", "Aggressive Trap",
     SUB e PUNCH em dB abaixo do pico; BOXINESS e PRESENCE em dB abaixo da fundamental. */
 inline Targets presetTargets (int index)
 {
-    if (index == 1) return {{ { -8, -3 }, { -14, -6 },  { -60, -10 }, { -22, -12 } }};  // Aggressive
-    if (index == 2) return {{ { -5, -2 }, { -22, -10 }, { -60, -16 }, { -60, -28 } }};  // Clean Sub
-    if (index == 3) return {{ { -5, -2 }, { -18, -9 },  { -60, -16 }, { -36, -22 } }};  // Club
-    return {{ { -6, -3 }, { -18, -8 }, { -60, -12 }, { -28, -16 } }};                    // Modern Trap
+    if (index == 1) return {{ { -9, -1 }, { -18, -6 },  { -60, -10 }, { -22, -12 } }};  // Aggressive
+    if (index == 2) return {{ { -7, -1 }, { -22, -10 }, { -60, -16 }, { -48, -28 } }};  // Clean Sub
+    if (index == 3) return {{ { -7, -1 }, { -20, -9 },  { -60, -16 }, { -36, -22 } }};  // Club
+    return {{ { -8, -1 }, { -19, -8 }, { -60, -12 }, { -28, -16 } }};                    // Modern Trap
 }
+
+/** O "Ajuste Alvo" sobe ou desce as janelas verdes das quatro zonas. */
+inline Targets shifted (Targets t, float offsetDb)
+{
+    for (auto& z : t)
+    {
+        if (z.lo > -59.0f)
+            z.lo += offsetDb;
+        z.hi += offsetDb;
+    }
+    return t;
+}
+
+/** Fronteira SUB/PUNCH: sobe com notas agudas para a fundamental ficar sempre no SUB. */
+inline float splitHz (float fundamental) noexcept
+{
+    return juce::jlimit (60.0f, 130.0f, fundamental * 1.3f);
+}
+
+inline float punchTopHz (float split) noexcept   { return juce::jmax (130.0f, 2.0f * split); }
 
 /** RMS por banda (24 dB/oct, janela de 75 ms) e pico geral com queda de 500 ms. */
 class BandMeter
@@ -31,7 +51,7 @@ class BandMeter
 public:
     void prepare (double sampleRate)
     {
-        const float edges[numBands][2] = { { 30, 60 }, { 60, 130 }, { 200, 400 }, { 700, 1500 } };
+        const float edges[numBands][2] = { { 25, 60 }, { 60, 130 }, { 200, 400 }, { 700, 1500 } };
         const juce::dsp::ProcessSpec spec { sampleRate, 512, 1 };
         const float q[2] = { 0.5412f, 1.3066f };
 
@@ -51,6 +71,22 @@ public:
         release = (float) std::exp (-1.0 / (0.5 * sampleRate));
         power.fill (0.0f);
         peak = 0.0f;
+        split = 60.0f;
+    }
+
+    /** Adapta SUB e PUNCH à nota. Não aloca: pode ser chamado na thread de áudio. */
+    void setFundamental (float hz) noexcept
+    {
+        const float wanted = splitHz (hz);
+        if (std::abs (wanted - split) < 1.0f)
+            return;
+        split = wanted;
+        for (size_t k = 0; k < 2; ++k)
+        {
+            filters[0][k + 2].setCutoffFrequency (split);          // topo do SUB
+            filters[1][k].setCutoffFrequency (split);              // base do PUNCH
+            filters[1][k + 2].setCutoffFrequency (punchTopHz (split));
+        }
     }
 
     void push (float mono) noexcept
@@ -71,7 +107,7 @@ public:
 private:
     std::array<std::array<juce::dsp::StateVariableTPTFilter<float>, 4>, numBands> filters;
     Levels power {};
-    float coeff = 0.0f, release = 0.0f, peak = 0.0f;
+    float coeff = 0.0f, release = 0.0f, peak = 0.0f, split = 60.0f;
 };
 
 /** Converte potências por banda + pico nas quatro leituras relativas. */
@@ -82,68 +118,6 @@ inline Levels zoneValues (const Levels& power, float peak) noexcept
     const float fundamental = juce::jmax (db (power[0]), db (power[1]));
     return { db (power[0]) - peakDb, db (power[1]) - peakDb,
              db (power[2]) - fundamental, db (power[3]) - fundamental };
-}
-
-/** Analisa os 5 s com mais graves de um áudio e devolve as leituras relativas.
-    Corre fora da thread de áudio. */
-inline bool analyseReference (const juce::AudioBuffer<float>& audio, double sampleRate, Levels& result)
-{
-    BandMeter meter;
-    meter.prepare (sampleRate);
-    const int hop = (int) (sampleRate * 0.1);
-
-    struct Block { Levels power; float peak; };
-    std::vector<Block> blocks;
-
-    for (int start = 0; start + hop <= audio.getNumSamples(); start += hop)
-    {
-        for (int i = start; i < start + hop; ++i)
-        {
-            float mono = 0.0f;
-            for (int c = 0; c < audio.getNumChannels(); ++c)
-                mono += audio.getSample (c, i);
-            meter.push (mono / (float) audio.getNumChannels());
-        }
-        Block block { {}, meter.getPeak() };
-        for (int b = 0; b < numBands; ++b)
-            block.power[(size_t) b] = meter.getPower (b);
-        blocks.push_back (block);
-    }
-
-    if (blocks.empty())
-        return false;
-
-    auto low = [&blocks] (size_t i) { return blocks[i].power[0] + blocks[i].power[1]; };
-    const size_t window = juce::jmin ((size_t) 50, blocks.size());
-    size_t best = 0;
-    float bestLow = -1.0f;
-    for (size_t s = 0; s + window <= blocks.size(); ++s)
-    {
-        float sum = 0.0f;
-        for (size_t i = s; i < s + window; ++i)
-            sum += low (i);
-        if (sum > bestLow) { bestLow = sum; best = s; }
-    }
-
-    Levels sum {};
-    float peakSum = 0.0f;
-    int used = 0;
-    for (size_t i = best; i < best + window; ++i)
-        if (10.0f * std::log10 (low (i) + 1.0e-12f) > silenceDb)
-        {
-            for (size_t b = 0; b < numBands; ++b)
-                sum[b] += blocks[i].power[b];
-            peakSum += blocks[i].peak;
-            ++used;
-        }
-
-    if (used == 0)
-        return false;
-
-    for (auto& p : sum)
-        p /= (float) used;
-    result = zoneValues (sum, peakSum / (float) used);
-    return true;
 }
 
 /** Deteção da fundamental com o algoritmo YIN, 25-200 Hz.
@@ -237,6 +211,78 @@ private:
     double rate = 4000.0;
     int factor = 11, write = 0, counter = 0;
 };
+
+/** Analisa os 5 s com mais graves de um áudio e devolve as leituras relativas.
+    Corre fora da thread de áudio. */
+inline bool analyseReference (const juce::AudioBuffer<float>& audio, double sampleRate, Levels& result)
+{
+    BandMeter meter;
+    meter.prepare (sampleRate);
+    const int hop = (int) (sampleRate * 0.1);
+
+    PitchTracker tracker;
+    tracker.prepare (sampleRate);
+    std::vector<float> monoBlock ((size_t) juce::jmax (1, hop));
+
+    struct Block { Levels power; float peak; };
+    std::vector<Block> blocks;
+
+    for (int start = 0; start + hop <= audio.getNumSamples(); start += hop)
+    {
+        for (int i = start; i < start + hop; ++i)
+        {
+            float mono = 0.0f;
+            for (int c = 0; c < audio.getNumChannels(); ++c)
+                mono += audio.getSample (c, i);
+            monoBlock[(size_t) (i - start)] = mono / (float) audio.getNumChannels();
+        }
+        tracker.push (monoBlock.data(), hop);
+        const float hz = tracker.detect();
+        if (hz > 0.0f)
+            meter.setFundamental (hz);
+        for (float v : monoBlock)
+            meter.push (v);
+        Block block { {}, meter.getPeak() };
+        for (int b = 0; b < numBands; ++b)
+            block.power[(size_t) b] = meter.getPower (b);
+        blocks.push_back (block);
+    }
+
+    if (blocks.empty())
+        return false;
+
+    auto low = [&blocks] (size_t i) { return blocks[i].power[0] + blocks[i].power[1]; };
+    const size_t window = juce::jmin ((size_t) 50, blocks.size());
+    size_t best = 0;
+    float bestLow = -1.0f;
+    for (size_t s = 0; s + window <= blocks.size(); ++s)
+    {
+        float sum = 0.0f;
+        for (size_t i = s; i < s + window; ++i)
+            sum += low (i);
+        if (sum > bestLow) { bestLow = sum; best = s; }
+    }
+
+    Levels sum {};
+    float peakSum = 0.0f;
+    int used = 0;
+    for (size_t i = best; i < best + window; ++i)
+        if (10.0f * std::log10 (low (i) + 1.0e-12f) > silenceDb)
+        {
+            for (size_t b = 0; b < numBands; ++b)
+                sum[b] += blocks[i].power[b];
+            peakSum += blocks[i].peak;
+            ++used;
+        }
+
+    if (used == 0)
+        return false;
+
+    for (auto& p : sum)
+        p /= (float) used;
+    result = zoneValues (sum, peakSum / (float) used);
+    return true;
+}
 
 inline juce::String noteName (float hz)
 {

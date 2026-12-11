@@ -70,7 +70,7 @@ private:
     KaomboLookAndFeel lookAndFeel;
     juce::Component content;       // desenhado a 900x660 e escalado
     KaomboDisplay display;
-    std::array<Knob, 12> knobs;    // 0-3: macros; 4-11: pequenos
+    std::array<Knob, 14> knobs;    // 0-4: macros; 5-13: pequenos
     juce::ComboBox key, profile, saturation;
     juce::TextButton autoMatch { "AUTO-MATCH" }, matchRef { "MATCH REF" };
     juce::ToggleButton keyTrack { "Key-Track" }, sidechain { "Sidechain Kick" };

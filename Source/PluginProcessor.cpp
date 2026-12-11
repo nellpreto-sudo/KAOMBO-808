@@ -6,7 +6,7 @@ namespace
     // Mesma ordem dos campos de kaombo::Settings.
     const char* const paramIds[] = { "input", "hpf", "sub", "level", "punch", "mud",
                                      "drive", "harm", "tone", "clip", "output",
-                                     "keytrack", "sat", "duckon", "duck" };
+                                     "keytrack", "sat", "duckon", "duck", "presence" };
 }
 
 KaomboProcessor::KaomboProcessor()
@@ -25,6 +25,7 @@ KaomboProcessor::KaomboProcessor()
 
 KaomboProcessor::~KaomboProcessor()
 {
+    stopTimer();
     pool.removeAllJobs (true, 20000);
 }
 
@@ -50,16 +51,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout KaomboProcessor::createLayou
 
     add ("input",  "Input",       -18.0f, 18.0f,    0.1f, 0.0f,    "dB");
     add ("hpf",    "Low Cut",      20.0f, 30.0f,    0.1f, 25.0f,   "Hz");
-    add ("sub",    "Sub Boost",          -6.0f, 6.0f,     0.1f, 0.0f,    "dB");
+    add ("sub",    "Sub Boost",          -12.0f, 12.0f,     0.1f, 0.0f,    "dB");
     add ("level",  "Nivelar Sub",   0.0f, 100.0f,   1.0f, 35.0f,   "%");
-    add ("punch",  "Punch",        -6.0f, 6.0f,     0.1f, 0.0f,    "dB");
-    add ("mud",    "Mud Cut",       0.0f, 6.0f,     0.1f, 4.0f,    "dB");
+    add ("punch",  "Punch",        -12.0f, 12.0f,     0.1f, 0.0f,    "dB");
+    add ("mud",    "Mud Cut",       0.0f, 12.0f,     0.1f, 4.0f,    "dB");
     add ("drive",  "Drive",         0.0f, 30.0f,    0.1f, 18.0f,   "dB");
     add ("harm",   "Harmonics",     0.0f, 100.0f,   1.0f, 35.0f,   "%");
     add ("tone",   "High Cut",   2000.0f, 20000.0f, 1.0f, 3000.0f, "Hz", 6000.0f);
     add ("clip",   "Clipper",       0.0f, 12.0f,    0.1f, 0.0f,    "dB");
     add ("output", "Output Trim", -18.0f, 12.0f,    0.1f, -1.0f,    "dB");
     add ("duck",   "Ducking Kick",  0.0f, 12.0f,    0.1f, 3.0f,    "dB");
+    add ("presence", "Presence",  -24.0f, 12.0f,    0.1f, 0.0f,    "dB");
+    add ("offset", "Ajuste Alvo", -12.0f, 12.0f,    0.1f, 0.0f,    "dB");
 
     layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "keytrack", 1 }, "Key-Track", false));
     layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "duckon", 1 }, "Sidechain Kick", true));
@@ -79,7 +82,7 @@ kaombo::Settings KaomboProcessor::readSettings() const
     auto v = [this] (size_t i) { return raw[i]->load(); };
     return { v (0), v (1), v (2), v (3) * 0.01f, v (4), v (5),
              v (6), v (7) * 0.01f, v (8), v (9), v (10),
-             v (11) > 0.5f, juce::roundToInt (v (12)), v (13) > 0.5f, v (14) };
+             v (11) > 0.5f, juce::roundToInt (v (12)), v (13) > 0.5f, v (14), v (15) };
 }
 
 void KaomboProcessor::prepareToPlay (double sampleRate, int)
@@ -97,7 +100,7 @@ void KaomboProcessor::prepareToPlay (double sampleRate, int)
     // Memória do Auto-Match: 4 compassos até 60 BPM (16 s), reservada aqui.
     const juce::ScopedLock lock (captureLock);
     captureState.store (idle);
-    capture.assign ((size_t) (sampleRate * 16.0), 0.0f);
+    capture.assign ((size_t) (sampleRate * 6.0), 0.0f);
     captureRate = sampleRate;
 }
 
@@ -122,11 +125,6 @@ void KaomboProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     juce::ScopedNoDenormals noDenormals;
     engine.setSettings (readSettings());
 
-    if (auto* head = getPlayHead())
-        if (const auto position = head->getPosition())
-            if (const auto tempo = position->getBpm())
-                bpm.store ((float) *tempo);
-
     auto main = getBusBuffer (buffer, true, 0);
     captureInput (main);
 
@@ -144,6 +142,7 @@ void KaomboProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     juce::dsp::AudioBlock<float> block (main);
     engine.process (block, key, keyChannels);
     fundamental.store (engine.getFundamental());
+    meter.setFundamental (engine.getFundamental());
     pushAnalysis (main);
 }
 
@@ -230,16 +229,24 @@ void KaomboProcessor::startAutoMatch()
     if (captureState.load() != idle || matching.load() || capture.empty())
         return;
 
-    const double seconds = 16.0 * 60.0 / juce::jlimit (60.0f, 220.0f, bpm.load());
-    captureLength.store ((int) (seconds * captureRate));
+    captureLength.store ((int) (4.0 * captureRate));   // 4 s chegam
     capturePos.store (0);
     status = {};
     captureState.store (armed);
+    startTimerHz (10);            // conclui mesmo que a janela seja fechada
 }
 
 void KaomboProcessor::cancelAutoMatch()
 {
     captureState.store (idle);
+    stopTimer();
+}
+
+void KaomboProcessor::timerCallback()
+{
+    pollAutoMatch();
+    if (captureState.load() == idle && ! matching.load())
+        stopTimer();
 }
 
 juce::String KaomboProcessor::pollAutoMatch()
@@ -258,7 +265,7 @@ juce::String KaomboProcessor::pollAutoMatch()
         auto audio = std::make_shared<std::vector<float>> (capture.begin(), capture.begin() + length);
         const double rate = captureRate;
         const auto settings = readSettings();
-        const auto goal = getTargets();
+        const auto goal = getEffectiveTargets();
         captureState.store (idle);
         matching.store (true);
 
@@ -291,7 +298,14 @@ juce::String KaomboProcessor::pollAutoMatch()
                     p->endChangeGesture();
                 }
             };
+            set ("input", r.settings.inputDb);
             set ("sub", r.settings.subDb);
+            set ("presence", r.settings.presenceDb);
+            set ("drive", r.settings.driveDb);
+            set ("clip", r.settings.clipDb);
+            set ("tone", r.settings.toneHz);
+            set ("output", r.settings.outputDb);
+            set ("sat", (float) r.settings.saturation);
             set ("punch", r.settings.punchDb);
             set ("mud", r.settings.mudDb);
             set ("harm", r.settings.harmonics * 100.0f);
@@ -322,6 +336,11 @@ kaombo::Targets KaomboProcessor::getTargets() const
     for (size_t b = 0; b < t.size(); ++b)
         t[b] = { targets[b * 2].load(), targets[b * 2 + 1].load() };
     return t;
+}
+
+kaombo::Targets KaomboProcessor::getEffectiveTargets() const
+{
+    return kaombo::shifted (getTargets(), apvts.getRawParameterValue ("offset")->load());
 }
 
 void KaomboProcessor::setTargets (const kaombo::Targets& t, const juce::String& name)

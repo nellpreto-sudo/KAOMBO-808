@@ -1,6 +1,7 @@
 // Testes sem DAW: DSP, medidores, pitch, estado e captura da interface.
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Samples.h"
 #include <iostream>
 
 namespace
@@ -195,28 +196,26 @@ int main (int argc, char** argv)
         check (d < -4.0f && d > -7.0f, "ducking de 6 dB mede " + juce::String (d, 1) + " dB");
     }
 
-    // Auto-Match em 808s sintéticos (F#1 com decaimento), nos quatro perfis
+    // Auto-Match: oito 808s muito diferentes x quatro perfis, mais o Ajuste Alvo
     {
-        std::vector<float> audio (48000 * 6);
-        for (size_t i = 0; i < audio.size(); ++i)
+        for (const auto& sample : samples808)
+            for (int profile = 0; profile < 4; ++profile)
+            {
+                const auto targets = kaombo::presetTargets (profile);
+                const auto r = kaombo::autoMatch (render808 (sample), 48000, {}, targets);
+                juce::String text;
+                for (auto v : r.zones)
+                    text << juce::String (v, 1) << " ";
+                check (r.valid && r.greens == 4, juce::String (sample.name) + " / " + kaombo::profileNames[profile]
+                       + ": " + juce::String (r.greens) + "/4 [" + text + "]");
+            }
+        for (float offset : { -3.0f, 3.0f })
         {
-            const double t = (double) i / 48000.0, note = std::fmod (t, 0.857);
-            audio[i] = (float) (0.6 * std::exp (-note * 1.5) * std::tanh (1.5 * std::sin (
-                           juce::MathConstants<double>::twoPi * 46.25 * t)));
+            const auto r = kaombo::autoMatch (render808 (samples808[0]), 48000, {},
+                                              kaombo::shifted (kaombo::presetTargets (0), offset));
+            check (r.greens >= 3, "ajuste alvo " + juce::String (offset) + " dB: " + juce::String (r.greens) + "/4");
         }
-        for (int profile = 0; profile < 4; ++profile)
-        {
-            kaombo::Settings s;
-            const auto targets = kaombo::presetTargets (profile);
-            const auto r = kaombo::autoMatch (audio, 48000, s, targets);
-            juce::String text;
-            for (auto v : r.zones)
-                text << juce::String (v, 1) << " ";
-            check (r.valid && r.greens >= 3, juce::String ("auto-match ") + kaombo::profileNames[profile] + ": "
-                   + juce::String (r.greens) + "/4 [" + text + "] sub " + juce::String (r.settings.subDb, 1)
-                   + " punch " + juce::String (r.settings.punchDb, 1) + " mud " + juce::String (r.settings.mudDb, 1)
-                   + " harm " + juce::String (r.settings.harmonics, 2));
-        }
+        const auto audio = render808 (samples808[0]);
 
         // o fluxo completo no processador: captura -> cálculo -> knobs
         KaomboProcessor p;

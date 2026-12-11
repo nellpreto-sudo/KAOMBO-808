@@ -11,67 +11,143 @@ struct MatchResult
     bool valid = false;
 };
 
-/** Processa o áudio capturado várias vezes, corrigindo Sub, Punch, Mud e Harmonics
-    até as zonas entrarem no alvo. Devolve a melhor tentativa. Nunca na thread de áudio. */
+/** Um clique: parte sempre de um ponto neutro (o resultado não depende dos knobs atuais),
+    põe a entrada a um nível padrão e corrige zona a zona, medindo o áudio processado,
+    até as quatro ficarem dentro do alvo. No fim iguala o volume de saída ao da entrada.
+    Nunca na thread de áudio. */
 inline MatchResult autoMatch (const std::vector<float>& input, double sampleRate,
-                              Settings settings, const Targets& targets)
+                              Settings s, const Targets& targets)
 {
     MatchResult best;
-    float bestError = 1.0e9f;
-    const int length = (int) juce::jmin (input.size(), (size_t) (sampleRate * 8.0));
+    const int length = (int) juce::jmin (input.size(), (size_t) (sampleRate * 6.0));
     if (length < (int) (sampleRate * 0.5))
         return best;
 
-    settings.duckOn = false;
-    juce::AudioBuffer<float> work (1, length);
+    juce::AudioBuffer<float> source (1, length), work (1, length);
+    source.copyFrom (0, 0, input.data(), length);
+    const float inputPeak = source.getMagnitude (0, length);
+    if (inputPeak < 0.001f)
+        return best;
 
-    for (int iteration = 0; iteration < 16; ++iteration)
+    s.inputDb = juce::jlimit (-18.0f, 18.0f, -6.0f - juce::Decibels::gainToDecibels (inputPeak));
+    s.subDb = s.punchDb = s.presenceDb = s.clipDb = s.outputDb = 0.0f;
+    s.mudDb = 4.0f;
+    s.harmonics = 0.35f;
+    s.driveDb = 18.0f;
+    s.toneHz = 3000.0f;
+    const bool duck = s.duckOn;
+    s.duckOn = false;
+
+    float bestError = 1.0e9f;
+
+    auto run = [&] (const Settings& settings)
     {
         Engine engine;
         engine.setSettings (settings);
         engine.prepare (sampleRate, 1);
-        work.copyFrom (0, 0, input.data(), length);
+        work.copyFrom (0, 0, source, 0, 0, length);
         juce::dsp::AudioBlock<float> block (work);
         engine.process (block);
+    };
 
+    for (int iteration = 0; iteration < 40; ++iteration)
+    {
+        run (s);
         Levels zones {};
         if (! analyseReference (work, sampleRate, zones))
-            return best;
+            break;
 
-        // erro: distância ao alvo (positivo = falta, negativo = sobra)
-        Levels error {};
+        // Aponta para dentro da janela (margem) para a luz não ficar na fronteira.
+        Levels error {};          // positivo = falta, negativo = sobra
         float total = 0.0f;
         int greens = 0;
         for (size_t z = 0; z < zones.size(); ++z)
         {
-            if (zones[z] < targets[z].lo)      error[z] = targets[z].lo - zones[z];
-            else if (zones[z] > targets[z].hi) error[z] = targets[z].hi - zones[z];
-            total += juce::jmin (12.0f, std::abs (error[z]));
-            greens += juce::exactlyEqual (error[z], 0.0f) ? 1 : 0;
+            const float margin = juce::jmin (1.0f, 0.25f * (targets[z].hi - targets[z].lo));
+            const float lo = targets[z].lo + margin, hi = targets[z].hi - margin;
+            if (zones[z] < lo)      error[z] = lo - zones[z];
+            else if (zones[z] > hi) error[z] = hi - zones[z];
+
+            const bool green = zones[z] >= targets[z].lo && zones[z] <= targets[z].hi;
+            greens += green ? 1 : 0;
+            total += juce::jmin (20.0f, std::abs (error[z]));
         }
 
         if (! best.valid || greens > best.greens || (greens == best.greens && total < bestError))
         {
-            best = { settings, zones, greens, true };
+            best = { s, zones, greens, true };
             bestError = total;
         }
-        if (greens == numBands)
+        if (total <= 0.0f)
             break;
 
-        auto nudge = [] (float e, float gain) { return e + (e > 0 ? 0.3f : e < 0 ? -0.3f : 0.0f) > 0
-                                                       ? gain * (e + 0.3f) : gain * (e - 0.3f); };
-        if (std::abs (error[0]) > 0.0f)
-            settings.subDb = juce::jlimit (-6.0f, 6.0f, settings.subDb + nudge (error[0], 0.8f));
-        if (std::abs (error[1]) > 0.0f)
-            settings.punchDb = juce::jlimit (-6.0f, 6.0f, settings.punchDb + nudge (error[1], 0.7f));
-        if (error[2] < 0.0f)
+        const float step = iteration < 20 ? 0.7f : 0.4f;
+        auto move = [step] (float& value, float amount, float lo, float hi)
         {
-            if (settings.mudDb >= 6.0f)
-                settings.harmonics = juce::jmax (0.0f, settings.harmonics - 0.05f);
-            settings.mudDb = juce::jlimit (0.0f, 6.0f, settings.mudDb - error[2]);
+            value = juce::jlimit (lo, hi, value + step * amount);
+        };
+
+        const float sub = error[0], punch = error[1], box = error[2], presence = error[3];
+
+        // SUB: EQ na fundamental; se não chegar, o clipper baixa os picos (cliques).
+        if (sub > 0.0f)
+        {
+            if (s.subDb < 12.0f)  move (s.subDb, sub, -12.0f, 12.0f);
+            if (s.subDb >= 5.0f || iteration > 6)  move (s.clipDb, sub, 0.0f, 12.0f);
         }
-        if (std::abs (error[3]) > 0.0f)
-            settings.harmonics = juce::jlimit (0.0f, 1.0f, settings.harmonics + nudge (error[3], 0.03f));
+        else if (sub < 0.0f)
+        {
+            if (s.clipDb > 0.0f)  move (s.clipDb, sub, 0.0f, 12.0f);
+            else                  move (s.subDb, sub, -12.0f, 12.0f);
+        }
+
+        if (std::abs (punch) > 0.0f)
+        {
+            move (s.punchDb, punch, -12.0f, 12.0f);
+            // sem material no punch, os harmónicos ajudam a criá-lo
+            if (punch > 0.0f && s.punchDb >= 12.0f)
+                move (s.harmonics, 0.1f, 0.0f, 1.0f);
+        }
+
+        if (box < 0.0f)
+        {
+            if (s.mudDb < 12.0f)  move (s.mudDb, -1.5f * box, 0.0f, 12.0f);
+            else                  move (s.harmonics, 0.03f * box, 0.0f, 1.0f);
+        }
+
+        if (presence > 0.0f)       // falta: primeiro harmónicos, depois EQ e drive
+        {
+            if (s.harmonics < 0.7f)          move (s.harmonics, 0.04f * presence, 0.0f, 1.0f);
+            else if (s.presenceDb < 12.0f)   move (s.presenceDb, presence, -12.0f, 12.0f);
+            else
+            {
+                move (s.harmonics, 0.03f * presence, 0.0f, 1.0f);
+                move (s.driveDb, presence, 0.0f, 30.0f);
+                if (iteration > 20)
+                    s.saturation = fuzz;     // último recurso para 808s muito limpos
+            }
+        }
+        else if (presence < 0.0f)  // sobra: tira EQ, depois harmónicos
+        {
+            move (s.presenceDb, presence, -24.0f, 12.0f);
+            if (s.presenceDb < -3.0f)
+                move (s.harmonics, 0.04f * presence, 0.0f, 1.0f);
+        }
+    }
+
+    if (best.valid)
+    {
+        // Mesmo volume antes e depois, sem deixar o pico passar de -0,3 dBFS.
+        run (best.settings);
+        const float outRms = work.getRMSLevel (0, 0, length);
+        const float outPeak = work.getMagnitude (0, length);
+        if (outRms > 0.0f && outPeak > 0.0f)
+        {
+            const float match = juce::Decibels::gainToDecibels (source.getRMSLevel (0, 0, length) / outRms);
+            const float room = juce::Decibels::gainToDecibels (Engine::ceiling / outPeak);
+            best.settings.outputDb = juce::jlimit (-18.0f, 12.0f, juce::jmin (match, room));
+        }
+        best.settings.duckOn = duck;
     }
     return best;
 }

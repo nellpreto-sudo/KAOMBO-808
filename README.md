@@ -22,8 +22,11 @@ SUB e PUNCH em dB abaixo do pico; BOXINESS e PRESENCE em dB abaixo da fundamenta
 
 - **Perfis:** Modern Trap, Aggressive Trap, Clean Sub, Club. São pontos de partida.
 - **Match Ref:** tira os alvos de um WAV/AIFF/FLAC (os 5 s com mais graves).
-- **Auto-Match:** clica, toca o 808 e espera 4 compassos. Ajusta Sub, Punch, Mud e Harmonics.
-  A janela do plugin tem de ficar aberta.
+- **Auto-Match:** um clique e toca o 808. Ouve 4 s, parte de um ponto neutro, ajusta a cadeia
+  toda (entrada, Sub, Punch, Mud, Harmonics, Presence, Drive, Clipper) e iguala o volume de saída.
+- **Ajuste Alvo:** sobe ou desce as janelas verdes das 4 zonas. Faz o Auto-Match depois de o mexer.
+- SUB e PUNCH acompanham a nota: em notas agudas a fronteira sobe (60 a 130 Hz).
+- A fundamental acende com uma luz branca no gráfico.
 - **Tom:** marca as notas da escala no espectro e avisa se o 808 está fora do tom.
 
 ## Sidechain do kick
